@@ -182,6 +182,7 @@ dialog::backdrop{background:rgba(20,18,42,.55)}
 
 .sdot{display:inline-block;width:9px;height:9px;margin-right:8px;border-radius:50%;background:#8C89AB}
 .sdot.online{background:#2E8B57}
+.cbox{display:contents}
 .claim{display:block;width:max-content;margin-top:6px;min-height:32px;padding:0 13px;border:0;border-radius:var(--rp,99px);background:var(--chip);color:var(--muted);font-size:13px;font-weight:700}
 .claim.mine{background:var(--accent);color:var(--on-accent)}
 .claim.other{background:var(--ink);color:var(--bg)}
@@ -392,7 +393,7 @@ let state = load();
 let tab = 'list';
 let pick = null;               // магазин, выбранный в строке ввода (не сохраняется)
 let members = {}, seenFull = false, joining = false, unread = { shop: 0, tasks: 0 }, ctxTimer = 0, undoSnap = null, toastTimer = 0, renderTimer = 0;
-let es = null, pushTimer = 0, pushing = false, syncState = 'off', retryTimer = 0, rsTimer = 0, lastTouch = 0, quietUntil = 0, syncErr = '', pendingClaim = null, afterName = null;
+let lastEv = 0, es = null, pushTimer = 0, pushing = false, syncState = 'off', retryTimer = 0, rsTimer = 0, lastTouch = 0, quietUntil = 0, syncErr = '', pendingClaim = null, afterName = null;
 let fromComposer = false, editingId = null, editStore = null, taskTo = '', taskDue = '', editTaskId = null, editTaskTo = '';
 
 /* ---------- данные ---------- */
@@ -461,7 +462,7 @@ const storeOf = (id, L = LS()) => L.stores.find(s => s.id === id);
 let lastU = 0;
 const now = () => (lastU = Math.max(Date.now(), lastU + 1));
 function touch(e, L = LS()) {
-  e.u = now();
+  e.u = Math.max(now(), (e.u || 0) + 1); lastU = Math.max(lastU, e.u);
   if (isFam(L) && state.sync.id) L.dirty[e.id] = e.u;
   return e;
 }
@@ -627,6 +628,7 @@ const famOn = () => tab === 'shop' && syncActive();
 function bylineHtml(i) {
   return famOn() && !i.done && i.by && i.by !== state.me ? `<span class="qty">Добавил: ${esc(i.by)}</span>` : '';
 }
+const claimBox = i => `<span class="cbox">${claimHtml(i)}</span>`;
 function claimHtml(i) {
   if (!famOn()) return '';
   if (i.done) return i.b ? `<span class="qty">Купил: ${esc(i.b)}</span>` : '';
@@ -642,8 +644,8 @@ function toggleClaim(id) {
   it.b = it.b === state.me ? '' : state.me;
   touch(it); save();
   const row = document.querySelector(`.row[data-id="${id}"]`);
-  const old = row && row.querySelector('.claim');
-  if (old) old.outerHTML = claimHtml(it);            // меняем только кнопку, строки не двигаются
+  const box = row && row.querySelector('.cbox');
+  if (box) box.innerHTML = claimHtml(it);            // меняем только кнопку, строки не двигаются
 }
 function openName(after) {
   afterName = after || null;
@@ -776,7 +778,7 @@ function renderList() {
     const rows = g.items.map(i => `
       <li class="row${i.done ? ' done' : ''}" data-id="${i.id}" style="--c:${g.color}">
         <button class="check" type="button" aria-label="Куплено: ${esc(i.name)}" aria-pressed="${i.done}">${ICONS.check}</button>
-        <div><span class="nm">${esc(i.name)}</span>${i.qty ? `<span class="qty">${esc(i.qty)}</span>` : ''}${bylineHtml(i)}${claimHtml(i)}</div>
+        <div><span class="nm">${esc(i.name)}</span>${i.qty ? `<span class="qty">${esc(i.qty)}</span>` : ''}${bylineHtml(i)}${claimBox(i)}</div>
         <button class="more" type="button" data-act="edit" aria-label="Изменить: ${esc(i.name)}">${ICONS.more}</button>
       </li>`).join('');
     h += `<section class="group">${g.name ? `<h2><i class="dot" style="--c:${g.color}"></i>${esc(g.name)}<small>${left ? left : 'всё куплено'}</small></h2>` : ''}<ul>${rows}</ul></section>`;
@@ -1182,6 +1184,8 @@ function toggle(id, row) {
   save();
   row.classList.toggle('done', it.done);
   row.querySelector('.check').setAttribute('aria-pressed', it.done);
+  const box = row.querySelector('.cbox');
+  if (box) box.innerHTML = claimHtml(it);           // «Я куплю» возвращается, если покупку вернули
   // Строка остаётся на месте, чтобы следующий тап попал точно в нужный продукт.
   // Купленное уйдёт вниз при следующем обновлении списка.
   renderChrome();
@@ -1338,8 +1342,9 @@ function startSync() {
   setSyncState('connecting');
   let src;
   try { src = new EventSource(listUrl()); } catch (e) { setSyncState('offline'); return; }
-  es = src;
-  src.onopen = () => { setSyncState('online'); schedulePush(0); };
+  es = src; lastEv = Date.now();
+  src.onopen = () => { lastEv = Date.now(); setSyncState('online'); schedulePush(0); };
+  src.addEventListener('keep-alive', () => { lastEv = Date.now(); });
   src.onerror = () => {
     setSyncState('offline');
     if (src.readyState === 2) retryTimer = setTimeout(startSync, 10000);   // соединение закрыто совсем
@@ -1350,6 +1355,7 @@ function startSync() {
 }
 
 function onStream(ev, isPatch) {
+  lastEv = Date.now();
   let m;
   try { m = JSON.parse(ev.data); } catch (e) { return; }
   if (!m) return;
@@ -1416,6 +1422,7 @@ function applyRemote(snap, full) {
   for (const [id, r] of Object.entries(snap.stores || {})) {
     if (!r || typeof r !== 'object' || !okId(id)) continue;
     const u = Number(r.u) || 0;
+    if (u > lastU && u < Date.now() + 864e5) lastU = u;   // часы телефонов могут расходиться
     if ((F.dead[id] || 0) >= u) continue;
     const next = { id, name: String(r.n || '').slice(0, 40), color: colorOk(r.c) ? r.c : PALETTE[0], u };
     if (!next.name) continue;
@@ -1426,6 +1433,7 @@ function applyRemote(snap, full) {
   for (const [id, r] of Object.entries(snap.items || {})) {
     if (!r || typeof r !== 'object' || !okId(id)) continue;
     const u = Number(r.u) || 0;
+    if (u > lastU && u < Date.now() + 864e5) lastU = u;   // часы телефонов могут расходиться
     if ((F.dead[id] || 0) >= u) continue;
     const sid = r.s ? String(r.s) : null;
     const next = { id, name: String(r.n || '').slice(0, 80), qty: String(r.q || '').slice(0, 60),
@@ -1439,6 +1447,7 @@ function applyRemote(snap, full) {
   for (const [id, r] of Object.entries(snap.tasks || {})) {
     if (!r || typeof r !== 'object' || !okId(id)) continue;
     const u = Number(r.u) || 0;
+    if (u > lastU && u < Date.now() + 864e5) lastU = u;   // часы телефонов могут расходиться
     if ((F.dead[id] || 0) >= u) continue;
     const next = { id, title: String(r.n || '').slice(0, 100), to: String(r.s || '').slice(0, 40),
                    due: /^\d{4}-\d{2}-\d{2}$/.test(String(r.r)) ? String(r.r) : '', by: String(r.a || '').slice(0, 20),
@@ -1935,6 +1944,12 @@ document.addEventListener('visibilitychange', () => {
   else if (document.visibilityState === 'hidden') beat();
 });
 window.addEventListener('online', () => { if (syncActive()) startSync(); });
+// Мобильный интернет иногда молча обрывает поток, а телефон считает, что всё подключено.
+// Firebase шлёт отметку каждые ~30 секунд; если её нет дольше 70 секунд, подключаемся заново.
+const staleSync = ms => syncActive() && document.visibilityState === 'visible' && Date.now() - lastEv > ms;
+setInterval(() => { if (staleSync(70000)) startSync(); }, 15000);
+window.addEventListener('focus', () => { if (staleSync(20000)) startSync(); });
+window.addEventListener('pageshow', e => { if (e.persisted && syncActive()) startSync(); });
 window.addEventListener('offline', () => { if (syncActive()) setSyncState('offline'); });
 if ('serviceWorker' in navigator) {
   const hadController = !!navigator.serviceWorker.controller;
