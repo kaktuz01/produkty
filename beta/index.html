@@ -186,6 +186,9 @@ dialog::backdrop{background:rgba(20,18,42,.55)}
 .claim{display:block;width:max-content;margin-top:6px;min-height:32px;padding:0 13px;border:0;border-radius:var(--rp,99px);background:var(--chip);color:var(--muted);font-size:13px;font-weight:700}
 .claim.mine{background:var(--accent);color:var(--on-accent)}
 .claim.other{background:var(--ink);color:var(--bg)}
+.claim.wait{display:flex;align-items:center;gap:7px;opacity:.75}
+.claim.wait::before{content:"";width:11px;height:11px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 /* дизайны: цвета для светлого и тёмного режимов */
 :root[data-skin=mint]{--bg:#EEF7F1;--surface:#FFFFFF;--ink:#16302A;--muted:#5F7B72;--line:#D9EBE1;--chip:#DDEFE5;--accent:#168A5A;--on-accent:#FFFFFF;--toast-accent:#5EE0A8}
 @media (prefers-color-scheme:dark){:root[data-skin=mint]:not([data-theme=light]){--bg:#0F1F1A;--surface:#172B24;--ink:#E8F6EE;--muted:#8DB0A2;--line:#24413A;--chip:#1F3A31;--accent:#3DD598;--on-accent:#072A1C;--toast-accent:#0E7A4E}}
@@ -863,24 +866,56 @@ function bylineHtml(i) {
   return famOn() && !i.done && i.by && i.by !== state.me ? `<span class="qty">Добавил: ${esc(i.by)}</span>` : '';
 }
 const claimBox = i => `<span class="cbox">${claimHtml(i)}</span>`;
+const claimWait = new Set();     // «Я куплю», которые ждут подтверждения сервера
 function claimHtml(i) {
   if (!famOn()) return '';
   if (i.done) return i.b ? `<span class="qty">Купил: ${esc(i.b)}</span>` : '';
+  if (claimWait.has(i.id)) return `<button class="claim wait" type="button" data-act="claim" disabled>Отправляю…</button>`;
   const mine = !!state.me && i.b === state.me;
   const cls = mine ? 'claim mine' : (i.b ? 'claim other' : 'claim');
   const label = mine || !i.b ? 'Я куплю' : `Купит: ${esc(i.b)}`;
   return `<button class="${cls}" type="button" data-act="claim" aria-pressed="${mine}">${mine ? '✓ ' : ''}${label}</button>`;
 }
-function toggleClaim(id) {
+function redrawClaim(id) {
   const it = LS().items.find(i => i.id === id);
-  if (!it) return;
-  if (!state.me) { pendingClaim = id; openName(); return; }
-  it.b = it.b === state.me ? '' : state.me;
-  touch(it); save();
-  const row = document.querySelector(`.row[data-id="${id}"]`);
-  const box = row && row.querySelector('.cbox');
-  if (box) box.innerHTML = claimHtml(it);            // меняем только кнопку, строки не двигаются
+  const box = document.querySelector(`.row[data-id="${id}"] .cbox`);
+  if (box && it) box.innerHTML = claimHtml(it);       // меняем только кнопку, строки не двигаются
   updateTiles();
+}
+// «Я куплю» в общем списке ставится только после подтверждения сервера.
+// Пока ответа нет, на кнопке «Отправляю…»; если за 8 секунд ответа нет, отметка не ставится.
+const CLAIM_TIMEOUT = 8000;
+async function toggleClaim(id) {
+  const L = LS(), it = L.items.find(i => i.id === id);
+  if (!it || claimWait.has(id)) return;
+  if (!state.me) { pendingClaim = id; openName(); return; }
+  const b = it.b === state.me ? '' : state.me;
+  if (!isFam(L) || !syncActive()) { it.b = b; touch(it); save(); redrawClaim(id); return; }
+  const fail = why => toast(`Нет подключения: ${b ? '«Я куплю»' : 'отмена «Я куплю»'} не сохранено. ${why}`, false, 4000);
+  if (navigator.onLine === false) { fail('Телефон не в сети.'); return; }
+  const u = Math.max(now(), (it.u || 0) + 1);
+  lastU = Math.max(lastU, u);
+  const body = { ['items/' + id]: { n: it.name, q: it.qty, s: it.store, d: it.done, u, a: it.by, b } };
+  claimWait.add(id); redrawClaim(id);
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = setTimeout(() => ctl && ctl.abort(), CLAIM_TIMEOUT);
+  let ok = false, why = 'Попробуйте ещё раз.';
+  try {
+    const r = await fetch(listUrl(), { method: 'PATCH', body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined });
+    const got = r.ok ? await r.json() : null;                       // сервер возвращает то, что записал
+    const rec = got && got['items/' + id] !== undefined ? got['items/' + id] : got && got.items && got.items[id];
+    ok = r.ok && (!rec || (rec.b === b && rec.u === u));
+    if (!r.ok) why = `Сервер ответил ошибкой (${r.status}).`;
+  } catch (e) {
+    why = e && e.name === 'AbortError' ? 'Сервер не ответил за 8 секунд.' : 'Попробуйте ещё раз.';
+  }
+  clearTimeout(timer);
+  claimWait.delete(id);
+  const cur = state.fam.items.find(i => i.id === id);
+  if (ok && cur && (cur.u || 0) < u) { cur.b = b; cur.u = u; saveLocal(); }
+  if (ok && syncState !== 'online') setSyncState('online');
+  if (!ok) { fail(why); if (syncState === 'online') { setSyncState('offline'); if (syncActive()) startSync(); } }
+  redrawClaim(id);
 }
 function openName(after) {
   afterName = after || null;
