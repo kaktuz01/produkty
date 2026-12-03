@@ -1,6 +1,6 @@
 // Service worker: приложение работает офлайн.
 // При обновлении файлов увеличьте номер версии ниже.
-const VERSION = 'produkty-v20';
+const VERSION = 'produkty-v21';
 const FILES = [
   './',
   './index.html',
